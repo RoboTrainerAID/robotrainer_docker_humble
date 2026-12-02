@@ -188,20 +188,30 @@ class UserStudyDifficultyNode(Node):
         bag_file_path = matches[0] if len(matches) == 1 else ""
         return bag_file_path
 
-    def create_nasa_tlx_plus_experiments(self, bag_per_force):
-        # get all experiments from database
+    def get_force_performance_pairs(self):
+        """Return [(force, tlx_performance), ...] for the participant's scored experiments."""
         experiments_response = requests.get(
-            f"{self.BACKEND_URL}/participants/{self.participant_id}/experiments", 
+            f"{self.BACKEND_URL}/participants/{self.participant_id}/experiments",
             headers={'accept': 'application/json'}
         )
-        if experiments_response.status_code == 200:
-            experiments = experiments_response.json()
-        else:
-            self.get_logger().info(f"Error: {experiments_response.status_code}, {experiments_response.text}")
+        if experiments_response.status_code != 200:
+            self.get_logger().error(f"Error: {experiments_response.status_code}, {experiments_response.text}")
+            return []
 
-        tlx_performance = {}
-        for experiment in experiments:
-            tlx_performance[experiment["force"]] = experiment["scores"]["performance"]
+        # Backend replies with {"experiments": [...]}
+        pairs = []
+        for experiment in experiments_response.json()["experiments"]:
+            performance = (experiment.get("scores") or {}).get("performance")
+            if performance is None:
+                # NASA-TLX fields start as null in the web form; skip unscored experiments
+                self.get_logger().warn(f"Skipping experiment without TLX performance: {experiment.get('name', experiment.get('_id'))}")
+                continue
+            pairs.append((experiment["force"], performance))
+        return pairs
+
+    def create_nasa_tlx_plus_experiments(self, bag_per_force):
+        tlx_performance = dict(self.get_force_performance_pairs())
+        self.get_logger().info(f"TLX performance per force: {tlx_performance}")
         participants_response = requests.get(
             f'{self.BACKEND_URL}/participants/{self.user_id}', 
             headers={'accept': 'application/json'}
@@ -327,18 +337,10 @@ class UserStudyDifficultyNode(Node):
 
         # load existing experiments from the backend to initialize the Bayesian optimization process
         self.initial_bo_data = []
-        experiments_response = requests.get(
-            f"{self.BACKEND_URL}/participants/{self.participant_id}/experiments", 
-            headers={'accept': 'application/json'}
-        )
-        if experiments_response.status_code == 200:
-            experiments = experiments_response.json()
-        else:
-            self.get_logger().info(f"Error: {experiments_response.status_code}, {experiments_response.text}")
-        for experiment in experiments:
+        for force, performance in self.get_force_performance_pairs():
             trial_data = (
-                {"virtual_force": experiment["force"]},
-                {self.optimization_objective: experiment["scores"]["performance"]},
+                {"virtual_force": force},
+                {self.optimization_objective: performance},
             )
             self.initial_bo_data.append(trial_data)
         self.get_logger().info(f"Loaded initial values: {self.initial_bo_data}")
